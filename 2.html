@@ -1,0 +1,684 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>AR Tarot - Three.js & MediaPipe</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #1a1a1a; font-family: 'Courier New', Courier, monospace; }
+        #canvas-container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 1; }
+        
+        /* UI Overlay */
+        #ui-layer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10;
+            pointer-events: none; /* 让点击穿透到Canvas */
+            display: flex; flex-direction: column; justify-content: space-between;
+        }
+
+        /* Top Bar */
+        .top-bar { padding: 10px; display: flex; justify-content: space-between; align-items: flex-start; background: linear-gradient(to bottom, rgba(0,0,0,0.8), transparent); pointer-events: auto; }
+        .status-box { color: #00ffcc; text-shadow: 0 0 5px #00ffcc; font-size: 14px; background: rgba(0,0,0,0.5); padding: 5px 10px; border-radius: 4px; border: 1px solid #00ffcc; }
+        
+        #video-preview { 
+            width: 120px; height: 90px; object-fit: cover; border: 2px solid #555; transform: scaleX(-1); 
+            display: none; /* JS控制显示 */
+            background: #000;
+        }
+
+        /* Center Message */
+        #center-msg {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: white; font-size: 24px; text-align: center; text-shadow: 0 0 10px black;
+            opacity: 0.8; transition: opacity 0.3s;
+        }
+
+        /* Bottom History Panel */
+        #history-panel {
+            max-height: 200px; overflow-y: auto; background: rgba(0,0,0,0.7);
+            color: #ddd; padding: 10px; font-size: 12px; pointer-events: auto;
+            border-top: 2px solid #444;
+            backdrop-filter: blur(5px);
+        }
+        .history-item { margin-bottom: 8px; border-bottom: 1px solid #333; padding-bottom: 4px; display: flex; align-items: center; }
+        .history-item img { width: 30px; height: 50px; margin-right: 10px; object-fit: cover; }
+        .card-meaning { color: #aaa; font-style: italic; font-size: 11px; margin-top: 2px; }
+        .reversed-tag { color: #ff4444; border: 1px solid #ff4444; font-size: 10px; padding: 0 4px; margin-left: 5px; border-radius: 3px; }
+
+        /* Controls */
+        #controls { pointer-events: auto; display: flex; gap: 10px; }
+        button { background: #333; color: white; border: 1px solid #666; padding: 5px 10px; cursor: pointer; }
+        button.active { background: #00ffcc; color: black; border-color: #00ffcc; }
+
+        /* Loading */
+        #loading { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: #000; z-index: 100; display: flex; justify-content: center; align-items: center; color: white; flex-direction: column; }
+    </style>
+    
+    <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+</head>
+<body>
+
+    <div id="loading">
+        <h2>★ AR Tarot Loading...</h2>
+        <p>如需手势控制请允许摄像头权限</p>
+        <button id="start-btn" style="padding: 10px 20px; font-size: 18px; display:none;">点击开始 / START</button>
+    </div>
+
+    <div id="canvas-container"></div>
+
+    <div id="ui-layer">
+        <div class="top-bar">
+            <div>
+                <div class="status-box" id="mode-status">Mode: MOUSE</div>
+                <div id="controls" style="margin-top:5px;">
+                    <button id="btn-mouse" class="active">🖱 Mouse</button>
+                    <button id="btn-hand">✋ Hand</button>
+                </div>
+            </div>
+            <video id="video-preview" playsinline></video>
+        </div>
+
+        <div id="center-msg">Waiting...</div>
+
+        <div id="history-panel">
+            <div style="font-weight:bold; margin-bottom:5px;">🔮 Reading History</div>
+            <div id="history-list"></div>
+        </div>
+    </div>
+
+<script type="x-shader/x-vertex" id="ashVertexShader">
+    uniform float uTime;
+    uniform float uLife;
+    attribute vec3 aRandom; // x=random offset, y=speed factor, z=noise offset
+    
+    varying float vAlpha;
+    
+    // Simple noise function
+    float rand(vec2 co){
+        return fract(sin(dot(co.xy ,vec2(12.9898,78.233))) * 43758.5453);
+    }
+
+    void main() {
+        vec3 pos = position;
+        
+        // Time based movement
+        // Particle moves up (y) and slightly disperses (x, z) based on noise
+        float t = uTime * aRandom.y * 2.0; 
+        
+        // Turbulence
+        pos.x += sin(t * 2.0 + aRandom.z) * 0.1 * t;
+        pos.z += cos(t * 1.5 + aRandom.z) * 0.1 * t;
+        pos.y += t * 1.5; // Float up
+
+        // Size attenuation
+        vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+        gl_PointSize = (4.0 * aRandom.x + 2.0) * (10.0 / -mvPosition.z);
+        gl_Position = projectionMatrix * mvPosition;
+
+        // Fade out based on life
+        vAlpha = 1.0 - (uTime / uLife);
+        if(vAlpha < 0.0) vAlpha = 0.0;
+    }
+</script>
+
+<script type="x-shader/x-fragment" id="ashFragmentShader">
+    uniform vec3 uColor;
+    varying float vAlpha;
+
+    void main() {
+        if (vAlpha <= 0.0) discard;
+        // Circular particle
+        vec2 coord = gl_PointCoord - vec2(0.5);
+        if(length(coord) > 0.5) discard;
+        
+        // Gold/Ash color gradient
+        vec3 finalColor = mix(vec3(0.5, 0.5, 0.5), uColor, vAlpha);
+        
+        gl_FragColor = vec4(finalColor, vAlpha);
+    }
+</script>
+
+<script>
+/**
+ * DATA & CONFIG
+ */
+const TAROT_DECK = [
+    { name: "The Fool", img: "https://upload.wikimedia.org/wikipedia/commons/9/90/RWS_Tarot_00_Fool.jpg", up: "新的开始，冒险，天真", rev: "鲁莽，不顾后果，愚蠢" },
+    { name: "The Magician", img: "https://upload.wikimedia.org/wikipedia/commons/d/de/RWS_Tarot_01_Magician.jpg", up: "创造力，技能，意志力", rev: "操纵，才华未被利用，不可信" },
+    { name: "The High Priestess", img: "https://upload.wikimedia.org/wikipedia/commons/8/88/RWS_Tarot_02_High_Priestess.jpg", up: "直觉，潜意识，神秘", rev: "被压抑的感情，表面化，困惑" },
+    { name: "The Empress", img: "https://upload.wikimedia.org/wikipedia/commons/d/d2/RWS_Tarot_03_Empress.jpg", up: "丰饶，自然，母亲", rev: "依赖，创造力受阻，空虚" },
+    { name: "The Emperor", img: "https://upload.wikimedia.org/wikipedia/commons/c/c3/RWS_Tarot_04_Emperor.jpg", up: "权威，结构，父亲形象", rev: "暴政，僵化，冷酷" },
+    { name: "The Hierophant", img: "https://upload.wikimedia.org/wikipedia/commons/8/8d/RWS_Tarot_05_Hierophant.jpg", up: "传统，精神指引，信仰", rev: "叛逆，非传统，新的信仰" },
+    { name: "The Lovers", img: "https://upload.wikimedia.org/wikipedia/commons/d/db/RWS_Tarot_06_Lovers.jpg", up: "爱，和谐，关系，选择", rev: "不平衡，分离，错误的决定" },
+    { name: "The Chariot", img: "https://upload.wikimedia.org/wikipedia/commons/9/9b/RWS_Tarot_07_Chariot.jpg", up: "控制，意志力，胜利", rev: "失控，攻击性，失败" },
+    { name: "Strength", img: "https://upload.wikimedia.org/wikipedia/commons/f/f5/RWS_Tarot_08_Strength.jpg", up: "力量，勇气，耐心", rev: "软弱，不安全感，蛮力" },
+    { name: "The Hermit", img: "https://upload.wikimedia.org/wikipedia/commons/4/4d/RWS_Tarot_09_Hermit.jpg", up: "内省，孤独，寻求真理", rev: "孤立，孤独，退缩" },
+    { name: "Wheel of Fortune", img: "https://upload.wikimedia.org/wikipedia/commons/3/3c/RWS_Tarot_10_Wheel_of_Fortune.jpg", up: "好运，因果，命运转折", rev: "厄运，阻力，不好的循环" }
+];
+// Generate Card Back Texture procedurally
+function createCardBackTexture() {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256; canvas.height = 512;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#2a0a3b'; ctx.fillRect(0,0,256,512);
+    ctx.strokeStyle = '#ffd700'; ctx.lineWidth = 5;
+    ctx.strokeRect(10,10,236,492);
+    ctx.beginPath(); ctx.arc(128, 256, 40, 0, Math.PI*2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(256,512); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(256,0); ctx.lineTo(0,512); ctx.stroke();
+    return new THREE.CanvasTexture(canvas);
+}
+// Placeholder for front if loading fails
+function createCardFrontText(text) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 300; canvas.height = 520;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0,0,300,520);
+    ctx.fillStyle = '#000'; ctx.font = '30px Arial'; ctx.textAlign = 'center';
+    ctx.fillText(text, 150, 260);
+    return new THREE.CanvasTexture(canvas);
+}
+
+/**
+ * THREE.JS SETUP
+ */
+let scene, camera, renderer;
+let currentCard = null;
+let particles = null;
+let cardBackMat, cardGeo;
+let raycaster, mouse;
+let clock = new THREE.Clock();
+
+// Game State
+const STATE = {
+    IDLE: 0,    // No card, waiting to spawn
+    WAITING: 1, // Card exists in distance
+    GRABBED: 2, // User is holding card
+    LOCKED: 3,  // Confirmed, showing result
+    ASH: 4      // Dissolving
+};
+let gameState = STATE.IDLE;
+let controlMode = 'mouse'; // 'mouse' or 'hand'
+let deck = [...TAROT_DECK]; // Copy deck
+
+// Hand State
+let handPos = new THREE.Vector2(); // Normalized -1 to 1
+let handAction = 'OPEN'; // OPEN, PINCH, FIST
+let isHandActive = false;
+
+// Physics/Animation vars
+let targetPos = new THREE.Vector3();
+let cardVelocity = new THREE.Vector3();
+
+// Initialization
+function init() {
+    const container = document.getElementById('canvas-container');
+
+    // Scene
+    scene = new THREE.Scene();
+    // Background gradient or simple color
+    scene.background = new THREE.Color(0x111111);
+
+    // Camera
+    camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 100);
+    camera.position.set(0, 0, 5);
+
+    // Renderer
+    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    container.appendChild(renderer.domElement);
+
+    // Lights
+    const ambLight = new THREE.AmbientLight(0xffffff, 0.6);
+    scene.add(ambLight);
+    const dirLight = new THREE.DirectionalLight(0xffd700, 1);
+    dirLight.position.set(2, 5, 5);
+    scene.add(dirLight);
+
+    // Common Resources
+    cardGeo = new THREE.BoxGeometry(1.5, 2.6, 0.05);
+    cardBackMat = new THREE.MeshStandardMaterial({ map: createCardBackTexture() });
+    
+    // Inputs
+    raycaster = new THREE.Raycaster();
+    mouse = new THREE.Vector2();
+
+    // Event Listeners
+    window.addEventListener('resize', onWindowResize);
+    document.addEventListener('mousemove', onMouseMove);
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('mouseup', onMouseUp);
+    
+    // Touch support for mouse mode
+    document.addEventListener('touchmove', (e)=>{
+        if(controlMode!=='mouse') return;
+        const touch = e.touches[0];
+        mouse.x = (touch.clientX / window.innerWidth) * 2 - 1;
+        mouse.y = -(touch.clientY / window.innerHeight) * 2 + 1;
+    }, {passive: false});
+    document.addEventListener('touchstart', (e)=>{
+        if(controlMode!=='mouse') return;
+        onMouseDown();
+    }, {passive: false});
+    document.addEventListener('touchend', (e)=>{
+        if(controlMode!=='mouse') return;
+        onMouseUp();
+    });
+
+    // Spawn first card logic trigger
+    spawnNextCard();
+
+    animate();
+}
+
+function spawnNextCard() {
+    if (gameState === STATE.ASH) return; // Wait for ash to finish
+    
+    // Clean up old
+    if(currentCard) {
+        scene.remove(currentCard);
+        currentCard = null;
+    }
+
+    if (deck.length === 0) {
+        deck = [...TAROT_DECK]; // Reshuffle
+        const div = document.createElement('div');
+        div.innerText = "--- DECK RESHUFFLED ---";
+        div.style.color = "#ffff00";
+        div.style.textAlign = "center";
+        document.getElementById('history-list').prepend(div);
+    }
+
+    // Pick Random Card
+    const idx = Math.floor(Math.random() * deck.length);
+    const data = deck.splice(idx, 1)[0];
+    const isReversed = Math.random() < 0.5;
+
+    // Load Texture
+    const loader = new THREE.TextureLoader();
+    // Use a placeholder first, then swap
+    const frontMat = new THREE.MeshStandardMaterial({ 
+        map: createCardFrontText(data.name),
+        color: 0xffffff
+    });
+    
+    loader.load(data.img, (tex) => {
+        frontMat.map = tex;
+        frontMat.needsUpdate = true;
+    }, undefined, () => {
+        console.warn("Image load failed, using text");
+    });
+
+    // Create Mesh
+    // Material array: Right, Left, Top, Bottom, Front(Z+), Back(Z-)
+    // We want Front texture on Z+ and Back on Z-
+    // Note: BoxGeometry UVs map differently. Simplest is [side, side, side, side, front, back]
+    // But Rider Waite images are portrait. 
+    const materials = [
+        new THREE.MeshStandardMaterial({ color: 0x222222 }), // Sides
+        new THREE.MeshStandardMaterial({ color: 0x222222 }),
+        new THREE.MeshStandardMaterial({ color: 0x222222 }),
+        new THREE.MeshStandardMaterial({ color: 0x222222 }),
+        frontMat, 
+        cardBackMat
+    ];
+
+    const mesh = new THREE.Mesh(cardGeo, materials);
+    
+    // Setup Data
+    mesh.userData = { 
+        info: data, 
+        isReversed: isReversed,
+        baseRotZ: isReversed ? Math.PI : 0 
+    };
+
+    // Initial Position (Floating in distance)
+    mesh.position.set((Math.random()-0.5)*2, (Math.random()-0.5)*1, -5);
+    mesh.rotation.y = Math.PI; // Face away initially (show back)
+    mesh.rotation.z = (Math.random() - 0.5) * 0.5; // Slight random tilt
+
+    scene.add(mesh);
+    currentCard = mesh;
+    gameState = STATE.WAITING;
+    updateStatus("Card Appeared. Pinch/Click to Grab.");
+}
+
+/**
+ * LOGIC LOOP
+ */
+function updateLogic() {
+    if (!currentCard) return;
+
+    // determine cursor source
+    const cursor = (controlMode === 'hand' && isHandActive) ? handPos : mouse;
+    raycaster.setFromCamera(cursor, camera);
+
+    const intersects = raycaster.intersectObject(currentCard);
+    const isHover = intersects.length > 0;
+    const isAction = (controlMode === 'hand') ? (handAction === 'PINCH') : mouseDown;
+
+    // State Machine
+    if (gameState === STATE.WAITING) {
+        // Idle animation
+        currentCard.position.y += Math.sin(clock.getElapsedTime()) * 0.002;
+        
+        // Interaction
+        if (isHover && isAction) {
+            gameState = STATE.GRABBED;
+            updateStatus("Grabbed! Bring close & Make FIST to Confirm.");
+        } else if (isHover) {
+            // Slight highlight pop
+            currentCard.scale.setScalar(1.1);
+            document.body.style.cursor = 'pointer';
+        } else {
+            currentCard.scale.setScalar(1.0);
+            document.body.style.cursor = 'default';
+        }
+    }
+    else if (gameState === STATE.GRABBED) {
+        // Follow cursor logic
+        // Project cursor z=0 to world
+        const vec = new THREE.Vector3(cursor.x, cursor.y, 0.5);
+        vec.unproject(camera);
+        const dir = vec.sub(camera.position).normalize();
+        const distance = 4; // Distance from camera
+        const target = camera.position.clone().add(dir.multiplyScalar(distance));
+        
+        // Lerp position for smoothness
+        currentCard.position.lerp(target, 0.1);
+        
+        // Rotation: Face camera, but respect reversed status
+        // Simple LookAt
+        currentCard.lookAt(camera.position);
+        // LookAt makes Z+ face camera. The Front is index 4 (Z+).
+        // If we want to show the FRONT, we just lookAt.
+        // But if we want to reveal it, we should flip it based on user action or auto?
+        // Let's say grabbing it reveals the FACE.
+        
+        // Apply Z rotation for reversed
+        currentCard.rotation.z += currentCard.userData.baseRotZ;
+
+        // Check for FIST/Confirm
+        if (controlMode === 'hand' && handAction === 'FIST') {
+            confirmCard();
+        } else if (controlMode === 'mouse' && !mouseDown) {
+            // Mouse release = confirm
+            confirmCard();
+        }
+    }
+}
+
+function confirmCard() {
+    gameState = STATE.LOCKED;
+    updateStatus("Fate Sealed.");
+    
+    const info = currentCard.userData.info;
+    const isRev = currentCard.userData.isReversed;
+    const meaning = isRev ? info.rev : info.up;
+    const orientationText = isRev ? "(逆位 / Reversed)" : "(正位 / Upright)";
+    const colorClass = isRev ? 'reversed-tag' : '';
+
+    // Add to History
+    const historyList = document.getElementById('history-list');
+    const item = document.createElement('div');
+    item.className = 'history-item';
+    item.innerHTML = `
+        <img src="${info.img}" style="${isRev?'transform:rotate(180deg)':''}">
+        <div>
+            <div><strong>${info.name}</strong> <span class="${colorClass}">${isRev ? 'REV' : 'UP'}</span></div>
+            <div class="card-meaning">${meaning}</div>
+        </div>
+    `;
+    historyList.prepend(item);
+
+    // Trigger Ash Effect after short delay
+    setTimeout(() => {
+        triggerAshEffect();
+    }, 1000);
+}
+
+/**
+ * ASH SHADER EFFECT
+ */
+function triggerAshEffect() {
+    gameState = STATE.ASH;
+    
+    // Create Particles matching card size
+    const particleCount = 4000;
+    const geo = new THREE.BufferGeometry();
+    const positions = [];
+    const randoms = []; // x: random offset, y: speed, z: noise offset
+
+    // Card dimensions
+    const width = 1.5;
+    const height = 2.6;
+
+    for(let i=0; i<particleCount; i++) {
+        // Distribute on card surface
+        const x = (Math.random() - 0.5) * width;
+        const y = (Math.random() - 0.5) * height;
+        const z = (Math.random() - 0.5) * 0.05;
+        positions.push(x, y, z);
+        
+        randoms.push(Math.random(), Math.random(), Math.random() * 10);
+    }
+
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('aRandom', new THREE.Float32BufferAttribute(randoms, 3));
+
+    const shaderMat = new THREE.ShaderMaterial({
+        uniforms: {
+            uTime: { value: 0 },
+            uLife: { value: 2.5 }, // Seconds
+            uColor: { value: new THREE.Color(0xffd700) }
+        },
+        vertexShader: document.getElementById('ashVertexShader').textContent,
+        fragmentShader: document.getElementById('ashFragmentShader').textContent,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending
+    });
+
+    particles = new THREE.Points(geo, shaderMat);
+    
+    // Match position/rotation of current card
+    particles.position.copy(currentCard.position);
+    particles.rotation.copy(currentCard.rotation);
+    
+    scene.add(particles);
+    scene.remove(currentCard); // Hide original mesh
+    currentCard = null;
+
+    // Cleanup particles after animation
+    setTimeout(() => {
+        scene.remove(particles);
+        particles = null;
+        spawnNextCard();
+    }, 2600);
+}
+
+/**
+ * RENDER LOOP
+ */
+function animate() {
+    requestAnimationFrame(animate);
+    
+    const dt = clock.getDelta();
+
+    updateLogic();
+
+    // Update particles
+    if (particles) {
+        particles.material.uniforms.uTime.value += dt;
+    }
+
+    renderer.render(scene, camera);
+}
+
+/**
+ * INPUT HANDLING
+ */
+let mouseDown = false;
+function onMouseDown() { mouseDown = true; }
+function onMouseUp() { mouseDown = false; }
+function onMouseMove(event) {
+    mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+    mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+}
+function onWindowResize() {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+/**
+ * UI & MEDIAPIPE INTEGRATION
+ */
+const modeStatus = document.getElementById('mode-status');
+const btnMouse = document.getElementById('btn-mouse');
+const btnHand = document.getElementById('btn-hand');
+const videoPreview = document.getElementById('video-preview');
+const centerMsg = document.getElementById('center-msg');
+
+function updateStatus(msg) {
+    centerMsg.innerText = msg;
+}
+
+btnMouse.addEventListener('click', () => setMode('mouse'));
+btnHand.addEventListener('click', () => setMode('hand'));
+
+function setMode(mode) {
+    controlMode = mode;
+    if (mode === 'mouse') {
+        btnMouse.classList.add('active');
+        btnHand.classList.remove('active');
+        modeStatus.innerText = "Mode: MOUSE";
+        videoPreview.style.display = 'none';
+        if (handsCamera) handsCamera.stop();
+    } else {
+        btnMouse.classList.remove('active');
+        btnHand.classList.add('active');
+        modeStatus.innerText = "Mode: HAND";
+        videoPreview.style.display = 'block';
+        startMediaPipe();
+    }
+}
+
+// MediaPipe Setup
+let hands, handsCamera;
+const startBtn = document.getElementById('start-btn');
+const loadingDiv = document.getElementById('loading');
+
+startBtn.addEventListener('click', () => {
+    loadingDiv.style.display = 'none';
+    // Try to start hand mode automatically
+    setMode('hand');
+});
+
+function startMediaPipe() {
+    if (hands) {
+        // Already init, just restart camera
+        const videoElement = document.getElementById('video-preview');
+        if(handsCamera) return; // Already running logic needed but simplified here
+    }
+
+    const videoElement = document.getElementById('video-preview');
+
+    try {
+        hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+        
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(onHandsResults);
+
+        handsCamera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 320,
+            height: 240
+        });
+
+        handsCamera.start()
+        .then(()=> console.log("Camera started"))
+        .catch(err => {
+            console.error(err);
+            alert("Camera failed (HTTPS required?). Falling back to mouse.");
+            setMode('mouse');
+        });
+
+    } catch (e) {
+        console.error(e);
+        setMode('mouse');
+    }
+}
+
+function onHandsResults(results) {
+    if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        isHandActive = true;
+        const lm = results.multiHandLandmarks[0];
+        
+        // 1. Position (Index finger tip 8 or center)
+        // MediaPipe x is 0-1 (left-right), y is 0-1 (top-bottom)
+        // Need to invert X for mirror effect
+        const x = 1.0 - lm[9].x; 
+        const y = lm[9].y;
+        
+        // Map to NDC (-1 to 1)
+        handPos.x = (x * 2) - 1;
+        handPos.y = -(y * 2) + 1;
+
+        // 2. Gesture Logic
+        const thumbTip = lm[4];
+        const indexTip = lm[8];
+        const middleTip = lm[12];
+        const ringTip = lm[16];
+        const pinkyTip = lm[20];
+        const wrist = lm[0];
+
+        // Distance Thumb-Index (PINCH)
+        const pinchDist = Math.hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y);
+        
+        // Check for FIST (Fingertips close to wrist/palm base)
+        // Simple average distance of tips to wrist
+        const tips = [indexTip, middleTip, ringTip, pinkyTip];
+        let avgDistToWrist = 0;
+        tips.forEach(t => avgDistToWrist += Math.hypot(t.x - wrist.x, t.y - wrist.y));
+        avgDistToWrist /= 4;
+
+        if (pinchDist < 0.05) {
+            handAction = 'PINCH';
+            updateStatus("Gesture: PINCH (Grabbing)");
+        } else if (avgDistToWrist < 0.15) { // Threshold depends on z-depth
+            handAction = 'FIST';
+            updateStatus("Gesture: FIST (Confirming)");
+        } else {
+            handAction = 'OPEN';
+            // Optional Point logic could go here
+        }
+
+    } else {
+        isHandActive = false;
+        handAction = 'NONE';
+    }
+}
+
+// Start
+window.onload = () => {
+    init();
+    startBtn.style.display = 'block';
+};
+
+</script>
+</body>
+</html>
